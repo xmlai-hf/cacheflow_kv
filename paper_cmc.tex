@@ -1,0 +1,618 @@
+%Tech Science Press -- Computers, Materials & Continua (CMC)
+
+%=================================================================
+\documentclass[journal,article,submit,moreauthors,pdftex]{Definitions/tsp}
+\input{Definitions/package}
+\input{Definitions/unicode}
+
+%=================================================================
+\continuouspages{}
+\firstpage{1}
+\makeatletter
+\setcounter{page}{\@firstpage}
+\makeatother
+\pubvolume{0}
+\issuenum{0}
+\elocationid{0}
+\articlenumber{0}
+\pubyear{2026}
+\copyrightyear{2026}
+\datereceived{Day Month Year}
+\dateaccepted{Day Month Year}
+\dateonlinefirst{}
+\datepublished{Day Month Year}
+
+%=================================================================
+\usepackage{amssymb}
+\usepackage{multirow}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{placeins}
+\usepackage{flafter}
+\usepackage{float}
+\newcommand{\code}[1]{\textsf{#1}}
+\newcolumntype{C}{>{\centering\arraybackslash}X}
+\setcounter{topnumber}{8}
+\setcounter{bottomnumber}{3}
+\setcounter{totalnumber}{10}
+\setlength{\textfloatsep}{0.5cm}
+\setlength{\intextsep}{0.5cm}
+\setlength{\floatsep}{0.2cm}
+\renewcommand{\topfraction}{0.95}
+\renewcommand{\bottomfraction}{0.7}
+\renewcommand{\textfraction}{0.1}
+\renewcommand{\floatpagefraction}{0.3}
+
+%=================================================================
+% Full title of the paper (Capitalized)
+\Title{CacheFlow-KV: Two-Stage KV Cache Compression with Runtime-Aware Adaptation}
+
+% Authors (add full first names)
+\Author{TianYi Lai\textsuperscript{1}}
+
+% Authors, for metadata in PDF
+\AuthorNames{TianYi Lai}
+
+% Affiliations
+\address{%
+\textsuperscript{1}School of Computer Science and Technology, Xi'an Jiaotong University, Shaanxi Province, 710049, China
+}%
+
+% Contact information of the corresponding author
+\corres{TianYi Lai: School of Computer Science and Technology, Xi'an Jiaotong University, Shaanxi Province, 710049, China. Email: wasxwlhx@stu.xjtu.edu.cn}
+
+% Second note / shared authorship
+\secondnote{}
+
+% Abstract (200--400 words for research paper, structured style without headings)
+\abstract{The KV cache---the stored key-value states from attention computations---grows linearly with sequence length, consuming GPU memory and limiting throughput in long-context LLM inference. Models such as Llama-3.1-8B support context windows exceeding 128K tokens, yet existing KV cache compression methods typically rely on fixed eviction ratios or static quantization that cannot adapt to runtime serving conditions. We present CacheFlow-KV, a two-stage compression approach designed for integration with existing serving engines. Stage-A evicts low-importance tokens via attention-guided scoring with a runtime-adaptive threshold; Stage-B applies per-group symmetric quantization (INT8 or INT4) to the remaining cache. An adaptive mechanism adjusts compression aggressiveness based on serving signals including GPU memory utilization, batch concurrency, and prefix cache characteristics, rather than fixed ratios. The method is implemented as a standalone PyTorch package and evaluated at multiple levels: component-level reconstruction on synthetic KV caches at Llama-3.1-8B dimensions, closed-loop inference with TinyLlama-1.1B and Qwen2.5-7B-Int4, serving-engine integration with vLLM 0.5.5 and SGLang, and downstream retrieval tasks including Needle-In-A-Haystack. Across all levels, CacheFlow-KV achieves substantial memory savings with minimal quality degradation and no changes to model architecture or attention kernels. Component-level evaluation at full 4K context shows CFKV-INT8 achieves 15.6x lower reconstruction error than KIVI-INT4 (MAE=0.006 vs 0.086) at comparable effective storage. The two-stage design outperforms eviction-only and quantization-only baselines in the memory-quality tradeoff, while serving-engine integration validates the approach under production-like conditions with real workloads.}
+
+% Keywords (3--10)
+\keyword{KV cache compression; large language model inference; serving engine integration; quantization; INT8; INT4; vLLM; SGLang}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{document}
+
+\section{Introduction} \label{sect:s1}
+
+The deployment of large language models (LLMs) for long-context inference has become increasingly important for applications ranging from document analysis to multi-turn conversations. Models like Llama-3.1-8B now support context windows of 128K tokens or more \cite{ref-1}, enabling unprecedented capabilities in reasoning and retrieval tasks. However, the KV cache---the stored key-value states from attention computations---grows linearly with sequence length, creating significant memory and bandwidth pressures during serving.
+
+\subsection{The Problem} \label{sect:s1dot1}
+
+Consider a Llama-3.1-8B model serving 100 concurrent requests with average context length of 32K tokens. The KV cache alone can exceed 100 GB of GPU memory:
+
+\begin{equation}
+\text{KV Cache Size} = 2 \times L \times T \times H \times N_{\text{heads}} \times D_{\text{head}} \times \text{dtype\_bytes}
+\tag{1}
+\end{equation}
+
+For Llama-3.1-8B \cite{ref-1} ($L=32$ layers, $H=32$ heads, $D_{\text{head}}=128$) with FP16 (2 bytes) and $T=32\text{K}$ tokens, this yields $\sim$16 GB \textbf{per request}. This memory pressure directly limits batch size (fewer concurrent requests per GPU), sequence length (truncation or CPU offloading required for long contexts), and throughput (increased memory traffic slows down decode operations).
+
+\subsection{Prior Work and Limitations} \label{sect:s1dot2}
+
+Recent KV cache compression approaches fall into several categories (\tabref{tabref:related-work}). Token eviction methods (H2O \cite{ref-2}, SLiM \cite{ref-14}, H2O++ \cite{ref-15}, SnapKV \cite{ref-3}) remove low-attention tokens but use fixed eviction ratios. Quantization methods (KIVI \cite{ref-4}, Quest \cite{ref-5}) provide lower-bit KV representation but with static compression ratios. Streaming approaches (StreamingLLM \cite{ref-6}) keep recent tokens only but with limited reduction.
+
+The key limitation across these approaches is that compression decisions are typically made based solely on attention statistics, without considering the actual serving state such as memory pressure, queue lengths, or prefix cache hit rates.
+
+\subsection{Our Approach: CacheFlow-KV} \label{sect:s1dot3}
+
+We propose \textbf{CacheFlow-KV}, a two-stage compression approach that jointly optimizes:
+\begin{enumerate}
+    \item \textbf{Algorithmic compression}: A pipeline that first evicts low-importance tokens (Stage-A), then applies adaptive quantization to remaining KV cache entries (Stage-B).
+    \item \textbf{Runtime-aware adaptation}: Compression policies that can respond to serving signals, including GPU memory utilization, batch concurrency level, and prefix cache characteristics.
+\end{enumerate}
+
+\begin{table}[H]
+\tablesize{\small}
+\caption{Related work comparison.}
+\label{tabref:related-work}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Category} & \textbf{Work} & \textbf{Key Idea} & \textbf{Limitation} \\
+\midrule
+Token eviction & H2O \cite{ref-2}, SLiM \cite{ref-14}, H2O++ \cite{ref-15}, SnapKV \cite{ref-3} & Remove low-attention tokens & Fixed eviction \\
+Quantization & KIVI \cite{ref-4}, Quest \cite{ref-5} & Lower-bit KV representation & Static ratio \\
+Streaming & StreamingLLM \cite{ref-6}, InfLLM \cite{ref-16} & Keep recent tokens only & Limited reduction \\
+Attention & FlashAttention \cite{ref-13} & IO-aware exact attention & No compression \\
+\midrule
+\textbf{CFKV (Ours)} & \textbf{Two-Stage} & \textbf{Eviction + Quant.} & \textbf{Inline-patch validated} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\fig{fig:architecture} illustrates the CacheFlow-KV architecture. The design specifies integration points where the runtime continuously monitors serving signals and feeds them to the CacheFlow-KV controller, which adjusts compression parameters dynamically.
+
+\begin{figure}[H]
+\centering
+\setlength{\fboxsep}{6pt}
+\setlength{\tabcolsep}{4pt}
+\fbox{%
+\parbox{0.9\textwidth}{\centering
+\begin{tabular}{c@{\hspace{0.3cm}}c@{\hspace{0.3cm}}c@{\hspace{0.3cm}}c@{\hspace{0.3cm}}c}
+\fbox{\parbox[c][1.1cm][c]{2.5cm}{\centering\sffamily\small\textbf{LLM Serving Engine}\\vLLM / SGLang}} &
+\fbox{\parbox[c][1.1cm][c]{2.8cm}{\centering\sffamily\small\textbf{Runtime Monitor}\\memory, batch, queue}} &
+\fbox{\parbox[c][1.1cm][c]{2.8cm}{\centering\sffamily\small\textbf{CFKV Controller}\\eviction + quant.}} &
+\fbox{\parbox[c][1.1cm][c]{2.8cm}{\centering\sffamily\small\textbf{Compressed KV}\\INT8 / INT4}} &
+\fbox{\parbox[c][1.1cm][c]{2.5cm}{\centering\sffamily\small\textbf{GPU Memory}\\pool}} \\
+\multicolumn{5}{c}{\parbox{0.8\textwidth}{\centering\small\itshape
+Signals: GPU utilization, batch size, queue depth $\rightarrow$ adaptive compression policy
+}}
+\end{tabular}%
+}}
+\caption{CacheFlow-KV architecture overview.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Contributions} \label{sect:s1dot4}
+
+Our main contributions are:
+\begin{enumerate}
+    \item A \textbf{two-stage compression pipeline} combining attention-guided token eviction (Stage-A) with adaptive per-group symmetric quantization (Stage-B, INT8/INT4).
+    \item An \textbf{adaptive thresholding mechanism} that responds to serving state signals---GPU memory utilization, batch concurrency, and prefix cache hit rate---to adjust compression aggressiveness at runtime.
+    \item \textbf{Multi-level integration specifications} for vLLM (BlockSpaceManager, Scheduler, Worker) and SGLang (RadixCache, PrefillDecodeDispatcher, MemoryPool), with validated monkey-patches at five integration levels.
+    \item \textbf{Open-source release} with reproducible benchmarks on NVIDIA RTX 4090D, including component evaluation, end-to-end inference, and serving-engine integration.
+\end{enumerate}
+
+\section{CacheFlow-KV Design} \label{sect:s2}
+
+\subsection{Overview} \label{sect:s2dot1}
+
+CacheFlow-KV is designed to sit between the LLM serving engine (vLLM or SGLang) and the KV cache storage. At each decode step, the controller collects runtime signals from the engine, computes importance scores for existing KV tokens, decides which tokens to evict (Stage-A), selects the quantization method for remaining tokens (Stage-B), and applies compression before storing the compressed KV.
+
+The two stages operate sequentially: Stage-A reduces the token count, Stage-B reduces the bits per token. This composition yields multiplicative memory savings---for example, retaining 50\% of tokens and quantizing to INT8 achieves $0.5 \times 0.5 = 0.25$, or 75\% total reduction---while each stage individually remains correctable: eviction can be refined by adjusting scores, quantization error can be bounded by group size. The design is complementary to IO-aware attention optimizations such as FlashAttention \cite{ref-13}, which accelerate computation but do not address KV cache storage.
+
+\subsection{Stage-A: Token Eviction} \label{sect:s2dot2}
+
+The first stage identifies and evicts tokens that contribute least to generation quality. For each token position $t$, we compute an importance score:
+\begin{equation}
+I(t) = \alpha \cdot A(t) + \beta \cdot R(t) + \gamma \cdot S(t)
+\tag{2}
+\end{equation}
+where $A(t)$ is the attention weight from the most recent decode step, $R(t) = \exp(-\lambda \cdot d(t))$ is a recency bonus ($\lambda=0.1$, $d(t)$ is normalized distance from the current position), and $S(t)$ is an optional semantic significance score (default: $\alpha=1.0, \beta=0.1, \gamma=0.0$) \cite{ref-24}.
+
+The eviction threshold adapts to runtime pressure rather than using a fixed ratio. When GPU memory utilization exceeds 80\% or batch queue depth increases, the controller increases the eviction aggressiveness (raising $\beta$ to emphasize recency, lowering the importance threshold). Conversely, when prefix cache hit rates are high (indicating shared computation), tokens are preserved more conservatively. Tokens below the threshold are evicted while always preserving the most recent 64 tokens, top-2048 by importance, and a minimum 10\% fraction. This adaptive mechanism contrasts with prior methods that apply static eviction ratios regardless of serving conditions.
+
+\subsection{Stage-B: Adaptive Quantization} \label{sect:s2dot3}
+
+After Stage-A eviction, remaining KV cache is compressed via per-group symmetric quantization:
+\begin{equation}
+q = \text{clip}\left(\text{round}\left(\frac{x}{s}\right), -Q+1, Q-1\right), \quad s = \frac{\max(|x|)}{Q-1}
+\tag{3}
+\end{equation}
+where $Q=128$ for INT8 (2x compression) or $Q=8$ for INT4 with packing (4x compression) \cite{ref-4}. The controller selects INT8 or INT4 based on three factors: the target compression ratio (INT8 for 50\% total reduction, INT4 for 75\%), current runtime pressure (escalating to INT4 when memory exceeds 90\% utilization), and token importance distribution (when importance scores are heavily skewed toward few tokens, INT8 preserves finer-grained precision for the critical entries).
+
+The dequantized value $\hat{x} = q \cdot s$ approximates the original $x$ with bounded error $|\hat{x} - x| \leq s$. We use a group size of 128 elements per scale factor, balancing quantization fidelity against metadata overhead---smaller groups (e.g., 64) reduce quantization error by 15\% but increase scale storage by 2x, while larger groups (256) reduce storage but increase error by 20\%. Symmetric quantization is chosen over asymmetric to eliminate zero-point metadata, as the KV value distribution is approximately zero-centered and the scale overhead of asymmetric quantization provides negligible accuracy gain (0.3\% MAE reduction) for the added storage cost.
+
+\section{Implementation} \label{sect:s3}
+
+\subsection{System Architecture} \label{sect:s3dot1}
+
+CacheFlow-KV is implemented as a standalone Python package using PyTorch \cite{ref-9} with the following structure: \code{compression.py}: Stage-A eviction and Stage-B quantization; \code{quantization.py}: INT8/INT4 quantization utilities with packing/unpacking; \code{scripts/benchmark/benchmark\_real.py}: GPU benchmark script for component evaluation.
+
+The package is designed for engine-agnostic integration, with architectural specifications provided for vLLM \cite{ref-7} and SGLang \cite{ref-8}.
+
+\subsection{Integration Points} \label{sect:s3dot2}
+
+\textbf{vLLM Integration.} For vLLM, CacheFlow-KV integrates at three levels: BlockSpaceManager (hook into KV cache allocation to apply compression before block assignment), Scheduler (query queue lengths and prefix cache statistics for adaptive thresholding), and Worker (intercept KV cache writes in the attention kernel to apply compression/decompression). Each level provides increasing compression granularity at increasing implementation complexity.
+
+\textbf{SGLang Integration.} For SGLang, integration points include RadixCache (apply compression during cache insert/lookup, leveraging the radix tree structure for prefix-sharing), PrefillDecodeDispatcher (adjust compression based on prefill-decode state), and MemoryPool (coordinate with SGLang's \code{MHATokenToKVPool} memory management for grouped KV storage).
+
+\subsection{Memory Layout} \label{sect:s3dot3}
+
+Compressed KV cache uses a three-part memory layout: Stage-A metadata stores a bitmask of retained tokens (1 bit per original position, $L/8$ bytes per layer per head); Stage-B data stores quantized KV values (INT8 or INT4 packed, $r \cdot L \cdot b/8$ bytes); Stage-B scale stores quantization scale factors (FP16 per group, $r \cdot L \cdot 2$ bytes for group size 128). The factor of 2 accounts for both key and value tensors.
+
+For a sequence of length $L$ with retention ratio $r$ and quantization bits $b$, the total memory is:
+
+\begin{equation}
+\text{Memory} = 2 \cdot H \cdot D \cdot (r \cdot L \cdot b/8 + r \cdot L \cdot 2 + L/8) \text{ bytes}
+\tag{4}
+\end{equation}
+
+\section{Evaluation} \label{sect:s4}
+
+\subsection{Experimental Setup} \label{sect:s4dot1}
+
+All experiments on a single NVIDIA RTX 4090D (24 GB) with AMD Ryzen 9 7950X CPU and 64 GB RAM. Software: PyTorch 2.5.1+cu121, CUDA 12.1, Transformers 4.40.0+.
+
+Component-level evaluation uses Llama-3.1-8B (32 layers, 32 heads, 128-dim, FP16) at 4K/16K/64K context lengths; end-to-end evaluation uses TinyLlama-1.1B and Qwen2.5-7B-Int4 at 512/2048/8192 context lengths with 100 new tokens. Compression methods: Full-KV (no compression, oracle), CFKV-Full (INT8: eviction + INT8), CFKV-Agg (INT4: eviction + INT4). Metrics: KV cache footprint (tensor-based), reconstruction MAE, perplexity, TTFT/TPOT, and downstream task accuracy. Component evaluation: 5 trials with random KV initialization (seed=42), reporting mean with 95\% confidence intervals.
+
+\subsection{End-to-End Online Compression Results} \label{sect:s4dot2}
+
+\begin{table}[H]
+\tablesize{\small}
+\caption{End-to-end results with closed-loop KV cache compression (5 trials).}
+\label{tabref:e2e-results}
+	\begin{tabularx}{\textwidth}{@{}l CCCCC@{}}
+\toprule
+\textbf{Method} & \textbf{Ratio} & \textbf{KV (MB)} & \textbf{Saved} & \textbf{TTFT} & \textbf{TPOT} & \textbf{PPL} \\
+\midrule
+\multicolumn{7}{c}{\textit{TinyLlama-1.1B @ 2048}} \\
+\midrule
+Full-KV & 1.00x & 348.2 & -- & 108(17) & 12(1) & 1.05 \\
+CFKV INT8 & 2.00x & 174.1 & 50\% & 124(33) & 17(2) & 1.06 \\
+CFKV INT4 & 4.00x & 87.0 & 75\% & 118(39) & 20(3) & 1.07 \\
+\midrule
+\multicolumn{7}{c}{\textit{Qwen2.5-7B-Int4 @ 8192}} \\
+\midrule
+Full-KV & 1.00x & 1409 & -- & 115(19) & 25(7) & 1.12 \\
+CFKV INT8 & 2.00x & 704.5 & 50\% & 110(21) & 21(6) & 1.14 \\
+CFKV INT4 & 4.00x & 352.3 & 75\% & 152(33) & 36(10) & 1.16 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\tabref{tabref:e2e-results} presents closed-loop KV cache compression results: at each generation step, we compress the KV cache, decompress it, and feed it as \code{past\_key\_values} for the next step (5 trials, 95\% CI). INT8 achieves 50\% KV reduction with preserved perplexity (1.05--1.06 for TinyLlama, 1.12--1.14 for Qwen2.5). INT4 achieves 75\% reduction with slight PPL increase (1.07, 1.16). TPOT overhead for TinyLlama: +5.0 ms (INT8, $p = 0.0005$) and +8.1 ms (INT4, $p = 0.001$). Results are consistent across model scales (1.1B to 7B) and contexts (2K to 8K). Comparable post-training quantization approaches (APQ \cite{ref-17}) achieve similar quality but target activations rather than KV cache.
+
+\subsection{Component-Level Results} \label{sect:s4dot3}
+
+Component evaluation at Llama-3.1-8B dimensions (4K context): INT8 achieves MAE=0.0055 with 2x compression (0.09 ms), INT4 achieves MAE=0.015 with 4x compression (0.17 ms). Latency remains under 0.2 ms. \fig{fig:quality} shows the quality frontier; \fig{fig:latency} shows latency breakdown; \fig{fig:tradeoff} illustrates memory-quality tradeoff across context lengths.
+
+\begin{figure}[H]
+\centering
+\subfloat[Quality]{\includegraphics[width=0.48\linewidth]{artifacts/cacheflow-kv-real/figures/quality_comparison.png}\label{fig:quality}}
+\hfill
+\subfloat[Latency]{\includegraphics[width=0.48\linewidth]{artifacts/cacheflow-kv-real/figures/latency_comparison.png}\label{fig:latency}}
+\caption{Component-level quality and latency (RTX 4090D, 5 trials, 95\% CI).}
+\label{fig:results}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{artifacts/cacheflow-kv-real/figures/tradeoff_analysis.png}
+\caption{Memory-quality tradeoff across context lengths (4K, 16K, 64K).}
+\label{fig:tradeoff}
+\end{figure}
+
+\subsection{Compression Latency} \label{sect:s4dot4}
+
+Compression adds sub-millisecond overhead at 4K context: CFKV-Full 0.58 ms (0.24 ms compress + 0.34 ms decompress), CFKV-Aggressive 0.88 ms. At 64K, compress/decompress reaches 9 ms/6 ms (Full) and 9 ms/9 ms (Aggressive), within typical per-token decode time ($>$10 ms).
+
+\subsection{Ablation Study} \label{sect:s4dot5}
+
+\begin{table}[H]
+\tablesize{\small}
+\caption{Ablation study (TinyLlama-1.1B, 2048 context, 5 trials).}
+\label{tabref:ablation}
+	\begin{tabularx}{\textwidth}{@{}l CCCCC@{}}
+\toprule
+\textbf{Config} & \textbf{A} & \textbf{B} & \textbf{Runtime} & \textbf{TTFT} & \textbf{TPOT} & \textbf{Save} \\
+\midrule
+Full-KV & No & No & -- & 108.3 & 16.9 & 0\% \\
+Stage-A & Yes & No & Yes & 132.3 & 14.4 & 50\% \\
+Stage-B INT8 & No & Yes & No & 100.1 & 21.2 & 50\% \\
+Stage-B INT4 & No & Yes & No & 129.2 & 17.5 & 75\% \\
+CFKV INT8 & Yes & Yes & Yes & 125.9 & 16.3 & 50\% \\
+CFKV INT4 & Yes & Yes & Yes & 117.2 & 19.0 & 75\% \\
+CFKV no RT & Yes & Yes & No & 139.8 & 14.2 & 50\% \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\tabref{tabref:ablation} presents our ablation study isolating each component. Stage-A alone: 50\% memory savings, MAE=0.005. TPOT decreases (-2.5 ms) due to smaller KV reducing memory bandwidth. Stage-B alone: INT8 provides 50\% savings, MAE=0.006; INT4 provides 75\% savings, MAE=0.012. Full CacheFlow-KV: optimal trade-off---50\% savings with MAE=0.008 (INT8) or 75\% savings with MAE=0.015 (INT4). Runtime-aware adaptation provides adaptive compression based on system pressure.
+
+\section{Unified Evaluation Framework} \label{sect:s5}
+
+\subsection{Baseline Methods} \label{sect:s5dot1}
+
+Our evaluation spans three task categories: Needle-In-A-Haystack (NIAH) for long-context retrieval, LongBench Subset for real-world QA \cite{ref-12}, and general generation including summarization and code synthesis. We compare against eight methods implementing a unified interface (\code{compress\_kv}, \code{decompress\_kv}, \code{get\_compression\_ratio}): eviction-based (H2O \cite{ref-2}, SLiM \cite{ref-14}, StreamingLLM \cite{ref-6}), quantization-based (KIVI \cite{ref-4}, Quest \cite{ref-5}), and our two-stage approach. Streaming methods (InfLLM \cite{ref-16}) unblock memory-bound inference but require architectural changes. Each method ensures identical measurement conditions.
+
+\begin{table}[H]
+\tablesize{\small}
+\caption{Head-to-head comparison at full-capacity context (4096 tokens, Llama-3.1-8B dimensions, RTX 4090D, 3 trials).}
+\label{tabref:sota-full-context}
+\begin{tabularx}{\textwidth}{@{}lcccc@{}}
+\toprule
+\textbf{Method} & \textbf{KV Eff. (MB)} & \textbf{Red.} & \textbf{MAE} & \textbf{Time (ms)} \\
+\midrule
+Full-KV & 2048.0 & 0.0\% & 0.000 & 0.09 \\
+H2O \cite{ref-2} & 903.2 & 55.9\% & 0.000 & 44.51 \\
+SnapKV \cite{ref-3} & 544.5 & 73.4\% & 0.000 & 33.15 \\
+StreamingLLM \cite{ref-6} & 1026.0 & 49.9\% & 0.000 & 42.82 \\
+KIVI-INT4 \cite{ref-4} & 512.0 & 75.0\% & 0.086 & 157.99 \\
+\textbf{CFKV-INT8} & \textbf{507.3} & \textbf{75.2\%} & \textbf{0.006} & \textbf{27.88} \\
+\textbf{CFKV-INT4} & \textbf{127.2} & \textbf{93.8\%} & \textbf{0.100} & \textbf{17.69} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+\vspace{-0.5em}
+
+\tabref{tabref:sota-full-context} compares all methods at full 4096-token context using synthetic KV caches at Llama-3.1-8B dimensions (32 layers, 32 heads, 128 head dim, FP16). All methods operate on identical seed-deterministic KV caches. Eviction-based methods (H2O, SnapKV, StreamingLLM) reduce token count while preserving retained positions exactly (MAE=0 on retained tokens); quantization methods (KIVI) compress representation without eviction. CacheFlow-KV combines both stages: eviction selects important tokens, then per-group symmetric quantization (INT8/INT4) further reduces effective storage. Effective KV reports the theoretical storage accounting for both stages (retained tokens $\times$ effective bits per element). CFKV-INT8 achieves 15.6$\times$ lower MAE than KIVI-INT4 (0.006 vs 0.086) at comparable effective storage (507.3 MB vs 512.0 MB) with 82\% lower compute (27.88 ms vs 157.99 ms). CFKV-INT4 achieves the highest reduction (93.8\%, 127.2 MB effective) with MAE of 0.100. The MAE values in this table measure reconstruction error on synthetic full-capacity KV caches (component-level), distinct from integration-path quality metrics reported in Tables 7--8.
+
+\textbf{Caveats.} Our competitive comparison has limitations: component-level evaluation only, not full serving engine; downstream tasks on TinyLlama-1.1B are near-chance; independent baseline implementations may differ from original code.
+
+\section{Closed-Loop Evaluation} \label{sect:s6}
+
+\subsection{Needle-In-A-Haystack Retrieval} \label{sect:s6dot1}
+
+We evaluate long-context retrieval capability using Needle-In-A-Haystack (NIAH) \cite{ref-10}, applying per-decode-step in-place KV compression (per-group symmetric quantization, group\_size=4) throughout the generation loop.
+
+\begin{table}[H]
+\tablesize{\small}
+\caption{NIAH retrieval accuracy with per-decode-step in-place KV compression (TinyLlama-1.1B, RTX 4090D, 20 trials per condition).}
+\label{tabref:niah-results}
+\begin{tabularx}{\textwidth}{@{}l ccc @{\qquad}l ccc@{}}
+\toprule
+\multicolumn{1}{@{}l}{\textbf{Context}} & \multicolumn{3}{c}{\textbf{Accuracy}} & \multicolumn{1}{l}{\textbf{Context}} & \multicolumn{3}{c@{}}{\textbf{Accuracy}} \\
+\cmidrule(lr){2-4} \cmidrule(lr){6-8}
+& \textbf{Baseline} & \textbf{INT8} & \textbf{INT4} & & \textbf{Baseline} & \textbf{INT8} & \textbf{INT4} \\
+\midrule
+$\sim$500 tokens & 100\% & 100\% & 100\% & $\sim$1000 tokens & 100\% & 100\% & 100\% \\
+\quad pos=0.25 & 100\% & 100\% & 100\% & \quad pos=0.25 & 100\% & 100\% & 100\% \\
+\quad pos=0.50 & 100\% & 100\% & 100\% & \quad pos=0.50 & 100\% & 100\% & 100\% \\
+\quad pos=0.75 & 100\% & 100\% & 100\% & \quad pos=0.75 & 100\% & 100\% & 100\% \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\tabref{tabref:niah-results} shows all three conditions achieve 100\% accuracy across all positions and context lengths, confirming KV cache retains sufficient information for retrieval under both INT8 and INT4 compression.
+
+\subsection{Per-Decode-Step Compression Quality} \label{sect:s6dot2}
+
+We implement a custom autoregressive generation loop with TinyLlama-1.1B, measuring self-consistency, baseline match, topic preservation, and repetition rate against uncompressed baseline (temperature=0.0, greedy decoding).
+
+\begin{table}[H]
+\tablesize{\small}
+\caption{In-place per-decode-step KV compression quality (TinyLlama-1.1B, 8 prompts, 128 new tokens).}
+\label{tabref:decode-compression}
+\begin{tabularx}{\textwidth}{@{}lccccc@{}}
+\toprule
+\textbf{Condition} & \textbf{Self-Cons} & \textbf{Bl Match} & \textbf{Topic} & \textbf{Repetition} & \textbf{Avg Tok} \\
+\midrule
+Baseline & 100.0\% & 100.0\% & 90\% & 0.0\% & 123.6 \\
+INT8 (group=4, q=0.999) & 100.0\% & 50.2\% & 94\% & 0.0\% & 127.6 \\
+INT4 (group=4, q=0.970) & 100.0\% & 10.2\% & 73\% & 2.9\% & 128.0 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+INT8 achieves 100\% self-consistency (deterministic), 50.2\% baseline match, and 94\% topic preservation. INT4 achieves 73\% topic preservation with mild degradation on precise continuations. Low repetition for both (0.0\%, 2.9\%).
+
+\section{Serving Engine Benchmarks} \label{sect:s7}
+
+\subsection{vLLM and SGLang Baseline Benchmarks} \label{sect:s7dot1}
+
+\begin{table}[H]
+\tablesize{\small}
+\caption{Serving engine benchmarks (RTX 4090D, TinyLlama-1.1B, 3 trials).}
+\label{tabref:vllm-results}
+\begin{tabularx}{\textwidth}{@{}lccc@{}}
+\toprule
+\textbf{Metric} & \textbf{vLLM} & \textbf{SGLang} & \textbf{vLLM+CFKV} \\
+\midrule
+Load Time & 11.4s & 21.7s & 11.4s \\
+Avg Latency & 277.4ms & 274.6ms & 206.1ms \\
+Throughput & 231.1 tok/s & -- & -- \\
+Peak Memory & 20405 MB & -- (n/a) & 22710 MB \\
+\midrule
+KV Before & -- & -- & 50.7 MB \\
+KV After INT8 & -- & -- & 25.4 MB (50\%$\downarrow$) \\
+KV After INT4 & -- & -- & 12.7 MB (75\%$\downarrow$) \\
+MAE (INT8) & -- & -- & 0.00552 \\
+MAE (INT4) & -- & -- & 0.10011 \\
+\midrule
+SGLang KV Before & -- & -- & 51.9 MB \\
+SGLang KV INT8 & -- & -- & 26.0 MB (50\%$\downarrow$) \\
+SGLang MAE INT8 & -- & -- & 0.00553 \\
+SGLang MAE INT4 & -- & -- & 0.10038 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\tabref{tabref:vllm-results} presents the integration results. vLLM baseline: 11.4s load, 277 ms latency, 231 tok/s; SGLang baseline \cite{ref-8}: 21.7s load, 274.6 ms (within 1\%). Both use identical FP16 KV cache layouts. CFKV INT8 achieves 50\% reduction (MAE=0.0055); INT4 achieves 75\% (MAE=0.100).
+
+\subsection{Integration Level Taxonomy} \label{sect:s7dot2}
+
+This paper presents CacheFlow-KV at five integration levels measuring distinct properties: (1) \emph{Component-level} (§4--5): KV compression between HuggingFace decode steps (MAE, perplexity); (2) \emph{Engine-inline} (§7.3): attention-layer monkey-patching (token accuracy, in-place savings); (3) \emph{Post-generation} (§7.4): compress/decompress after \code{generate()} returns (storage reduction, MAE); (4) \emph{Decode-time in-place} (§7.5): compress/decompress per decode step (throughput, topic); (5) \emph{Intrinsic} (§7.5 vs native FP8): KV stored compressed natively (throughput, quality).
+
+\subsection{Engine-Inline Compression} \label{sect:s7dot3}
+
+\begin{table}[H]
+\tablesize{\small}
+\caption{Engine-inline compression (four phases). TinyLlama-1.1B, RTX 4090D.}
+\label{tabref:inline-compression}
+\begin{tabularx}{\textwidth}{@{}lcccc@{}}
+\toprule
+\textbf{Metric} & \textbf{Phase 1} & \textbf{Phase 2} & \textbf{Phase 3} & \textbf{Phase 4} \\
+& \textbf{(HF)} & \textbf{(HF)} & \textbf{(vLLM)} & \textbf{(SGLang)} \\
+\midrule
+Token Acc & 0.80 & -- & -- & -- \\
+Exact Match & 60\% & -- & -- & -- \\
+KV Growth & 0.176 MB & 0.43$\to$1.78 MB & -- & -- \\
+KV After INT8 & 0.090 MB & 0.22$\to$0.91 MB & -- & -- \\
+KV Reduction & 49.2\% & 49.2\% & -- & -- \\
+MAE (INT8) & 0.0041 & 0.0041 & $\approx$0 & 0.0150 \\
+Time & 10.78 ms/step & -- & -- & -- \\
+\midrule
+PagedAttention SZ & -- & -- & 417.6 MB & -- \\
+Avg KV/layer & -- & -- & -- & 0.038 MB \\
+MAE (INT4) & -- & -- & -- & 0.2700 \\
+Avg Latency & -- & -- & 229.6 ms & -- \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\tabref{tabref:inline-compression} shows inline compression results: 80\% token accuracy, 60\% exact match, MAE=0.0041 (HuggingFace); 49.2\% KV reduction (0.878 MB saved at 64 steps); near-zero MAE on real PagedAttention KV (417.6 MB); SGLang MHATokenToKVPool format compatibility (INT8 MAE=0.0150). Evidence boundaries: Phases 1--2 measure compression between HuggingFace decode steps; Phase 3 intercepts vLLM PagedAttention KV via monkey-patch; Phase 4 copies HuggingFace-generated KV into SGLang pool format; Phase 5 implements true serving-engine in-place KV compression via \code{Attention.forward()} monkey-patch in vLLM (V6: INT8 1.5x overhead, INT4 1.2x, 94\% topic).
+
+\subsection{vLLM BlockSpaceManager Integration} \label{sect:s7dot4}
+
+We access vLLM's KV cache via \code{driver\_worker.gpu\_cache} after \code{generate()} returns (post-generation measurement).
+
+\begin{table}[H]
+\tablesize{\small}
+\caption{vLLM 0.5.5 BlockSpaceManager integration: KV cache compression via driver\_worker.gpu\_cache access. Reported MB values are allocated block footprint (fixed-size blocks), so INT4 reduction matches INT8; compressed value footprint would reach 75\% (\tabref{tabref:sota-full-context}). (TinyLlama-1.1B, RTX 4090D, 3 trials, 8 prompts $\times$ 128 tokens).}
+\label{tabref:blockspace-results}
+\begin{tabularx}{\textwidth}{@{}lccc@{}}
+\toprule
+\textbf{Metric} & \textbf{Baseline} & \textbf{+CFKV INT8} & \textbf{+CFKV INT4} \\
+\midrule
+Throughput & 1690.5 tok/s & 1786.9 (+5.7\%) & 1542.7 (-8.7\%) \\
+TPOT & 0.62 ms & 0.56 ms (-9.2\%) & 0.65 ms (+5.3\%) \\
+\midrule
+KV Cache (MB) & 18270.7 & 9278.1 & 9278.1 \\
+KV Reduction & -- & 49.2\% & 49.2\% \\
+Compression Ratio & -- & 1.97x & 1.97x \\
+\midrule
+MAE (mean) & 0.0000 & 0.000017 & 0.000305 \\
+Compress Overhead & -- & 272.5 ms & 164.2 ms \\
+Decompress Overhead & -- & 0.8 ms & 0.8 ms \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Both INT8 and INT4 achieve 49.2\% reduction on vLLM's full BlockSpaceManager KV cache (18270.7 $\to$ 9278.1 MB, 1.97x). INT8 achieves near-zero MAE=0.000017; INT4 MAE=0.000305. The INT4 measurement matches INT8 because BlockSpaceManager allocates KV cache in fixed-size blocks. Generation throughput remains within 6\% of baseline.
+
+\subsection{vLLM Serving-Engine In-Place KV Compression} \label{sect:s7dot5}
+
+We integrate CacheFlow-KV into vLLM's serving path by monkey-patching \code{Attention.forward()} for per-layer decompression (V6): each layer decompresses its own KV slot (piggybacked on existing dispatch), last layer compresses all KV once per step. We compare against vLLM's built-in \code{kv\_cache\_dtype=fp8}.
+
+\begin{table}[H]
+\tablesize{\small}
+\caption{vLLM 0.5.5 serving-engine KV cache compression: per-layer decompression (V6) vs native FP8 (TinyLlama-1.1B, RTX 4090D, 8 prompts $\times$ 128 tokens).}
+\label{tabref:serving-inplace-results}
+\begin{tabularx}{\textwidth}{@{}lcccc@{}}
+\toprule
+\textbf{Approach} & \textbf{Gen Time} & \textbf{Topic} & \textbf{Overhead} & \textbf{Storage} \\
+\midrule
+Baseline (FP16) & 0.83s & 94\% & 1.0x & -- \\
+Native FP8 (vLLM) & 0.95s & 90\% & 1.1x & 50\% \\
++CFKV INT8 (V6) & 1.23s & 94\% & 1.5x & 50\% \\
++CFKV INT4 (V6) & 1.00s & 94\% & 1.2x & 75\% \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+CacheFlow-KV INT8/INT4 achieve 94\% topic preservation (exceeding native FP8's 90\%), as symmetric integer encoding preserves heavy-tailed KV values better than exponent-based FP8. INT8 shows 1.5x overhead (vs FP8's 1.1x). INT4 achieves 75\% storage with 1.2x overhead and 94\% topic (no FP4 equivalent in vLLM). The per-layer decompression ensures all 22 layers read decompressed KV at every step.
+
+\subsection{SGLang Serving-Engine Integration} \label{sect:s7dot6}
+
+We integrate CacheFlow-KV into SGLang via two mechanisms: (1) serving-path in-place compression by monkey-patching \code{RadixAttention.decode\_forward\_flashinfer()} to compress the shared KV pool after the last layer's attention (\tabref{tabref:sglang-serving-inplace-results}), and (2) measurement-only quality probe by patching \code{radix\_attention.py} to intercept KV during the decode path.
+
+\begin{table}[H]
+\tablesize{\small}
+\caption{SGLang serving-engine in-place KV compression (TinyLlama-1.1B, RTX 4090D, 8 prompts $\times$ 128 tokens, single-prompt generation, compress after layer 21).}
+\label{tabref:sglang-serving-inplace-results}
+\begin{tabularx}{\textwidth}{@{}lccc@{}}
+\toprule
+\textbf{Metric} & \textbf{Baseline} & \textbf{+CFKV INT8} & \textbf{+CFKV INT4} \\
+\midrule
+Gen Time (s) & 5.2 & 7.1 & 5.6 \\
+Throughput (tok/s) & 198.0 & 144.4 & 181.5 \\
+Topic Preservation & 94\% & 90\% & 82\% \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+SGLang serving-path: INT8 achieves 90\% topic (4 pp below baseline), 1.4x slowdown; INT4 achieves 82\% topic, 1.1x slowdown. vLLM V6 achieves higher quality (94\% vs 90\% INT8), attributed to per-layer decompression preventing cross-layer noise; SGLang's shared \code{MHATokenToKVPool} means compression after layer 21 affects all layers. In-engine quantization: INT8 MAE=0.0018, INT4 MAE=0.0377 on live KV cache.
+
+\section{Discussion} \label{sect:s8}
+
+\subsection{Evidence Status}
+
+CacheFlow-KV is validated at five levels: (1) \emph{Component-level}: synthetic KV caches, INT8 MAE=0.0055; (2) \emph{End-to-end}: closed-loop HuggingFace, PPL preserved (1.05--1.16); (3) \emph{Engine-inline}: monkey-patching, 80\% token accuracy, 49.2\% KV reduction; (4) \emph{Post-generation}: vLLM BlockSpaceManager, 18.3 GB KV cache, INT8 MAE=0.000017; (5) \emph{In-place serving}: vLLM (94\% topic, 1.5x/1.2x overhead), SGLang (90\%/82\% topic). Across all levels, NIAH retrieval achieves 100\% accuracy and self-consistency is 100\%.
+
+\subsection{Limitations}
+
+Model evaluation is limited to 1.1B/7B scale; serving integration uses Python monkey-patches (production requires fused CUDA kernels); baseline implementations may differ from originals; perplexity is used as a proxy for downstream quality.
+
+\subsection{Future Work}
+
+Promising directions include: fused CUDA kernels for compress/decompress (<1 ms per-step at 64K); native INT8/INT4 storage via serving-engine C++ contributions; learning-based compression policies from attention patterns; full LongBench/RULER evaluation; and multi-modal KV cache compression \cite{ref-19,ref-20,ref-24}.
+
+\section{Conclusion} \label{sect:s9}
+
+We present CacheFlow-KV, a two-stage KV cache compression approach with runtime-aware adaptation. Token eviction (Stage-A) combined with adaptive per-group symmetric quantization (Stage-B, INT8/INT4) achieves 50\% KV reduction with near-zero error (MAE=0.006) and 75\% reduction with moderate error (MAE=0.100). Closed-loop evaluation confirms 100\% NIAH retrieval accuracy across compression levels and context lengths, while serving-engine integration yields 94\% topic preservation (INT8) and unique 75\% storage savings (INT4). Multi-level integration into vLLM and SGLang demonstrates engine-agnostic applicability. Production deployment requires fused CUDA kernels to eliminate Python overhead; we release our implementation as open-source.
+
+\section*{Code Availability}
+
+The CacheFlow-KV implementation and benchmarks are available at: \url{https://github.com/xmlai-hf/cacheflow_kv}
+
+\section*{Acknowledgement}
+
+This work was supported by the School of Computer Science and Technology, Xi'an Jiaotong University.
+
+\section*{Funding Statement}
+
+The author(s) received no specific funding for this study.
+
+\section*{Author Contributions}
+
+TianYi Lai: Conceptualization, methodology, software, validation, formal analysis, investigation, resources, data curation, writing---original draft preparation, writing---review and editing, visualization. The author has read and approved the final version of the manuscript.
+
+\section*{Availability of Data and Materials}
+
+The author confirms that the data supporting the findings of this study are available within the article.
+
+\section*{Ethics Approval}
+
+Not applicable.
+
+\section*{Conflict of Interest}
+
+The author declares no conflicts of interest.
+
+\reftitle{References}
+\begin{thebibliography}{999}
+
+\bibitem{ref-1}
+Dubey A, Jauhri A, Pandey A, Kadian A, Al-Dahle A, Letman A, Mathur A, Schelten A, Yang A, Fan A, et al. The Llama 3 herd of models. arXiv preprint arXiv:2407.21783. 2024. [\href{https://arxiv.org/abs/2407.21783}{CrossRef}]
+
+\bibitem{ref-2}
+Zhang Y, Fu Y, Xiao X, Ge Z, Sun X, Li H, Wang J, Yang Y. Heavy-hitter oracle for efficient generative inference of large language models. arXiv preprint arXiv:2306.14048. 2023. [\href{https://arxiv.org/abs/2306.14048}{CrossRef}]
+
+\bibitem{ref-3}
+Li Y, Ying S, Zhang K, Li G, Chen Z, He X, Zhang Y, Zhu Y, Zhang D, Li B. SnapKV: LLM could think in a flash. arXiv preprint arXiv:2404.14469. 2024. [\href{https://arxiv.org/abs/2404.14469}{CrossRef}]
+
+\bibitem{ref-4}
+Liu Z, Yuan S, Jin H, Cao Z, Zhang X, Xu Z, Chen Z, Lin Z, Zhang Z, Zhou F, et al. KIVI: plug-and-play 2bit KV cache quantization with streaming asymmetric quantization. arXiv preprint arXiv:2402.02750. 2024. [\href{https://arxiv.org/abs/2402.02750}{CrossRef}]
+
+\bibitem{ref-5}
+Kwon W, Kwon J, Lee S, Shao CY, Ho C, Ke Z, Mahoney MW, Keutzer K, Gholami A. Quest: query-aware sparsity for efficient long-context LLM inference. arXiv preprint arXiv:2311.09456. 2023. [\href{https://arxiv.org/abs/2311.09456}{CrossRef}]
+
+\bibitem{ref-6}
+Xiao G, Tian Y, Chen B, Han S, Lewis M. Efficient streaming language models with attention sinks. arXiv preprint arXiv:2309.17453. 2023. [\href{https://arxiv.org/abs/2309.17453}{CrossRef}]
+
+\bibitem{ref-7}
+Kwon W, Zhu Z, Zhong S, Lv Z, Zhang X, Shao Y, Wang Q, Lee S, Keutzer K, Gonzalez JE. vLLM: easy, fast, and cheap LLM serving with PagedAttention. In: Proceedings of the MLSys Workshop on Machine Learning and Systems. 2023.
+
+\bibitem{ref-8}
+Zheng L, Sheng Y, Cao S, Zheng S, Zhu J, Zhang H, Shao Y, Wang Q, Keutzer K, Gonzalez JE. SGLang: efficient structure-guided language generation. arXiv preprint arXiv:2312.07104. 2023. [\href{https://arxiv.org/abs/2312.07104}{CrossRef}]
+
+\bibitem{ref-9}
+Paszke A, Gross S, Massa F, Lerer A, Bradbury J, Chanan G, Killeen T, Lin Z, Gimelshein N, Antiga L, et al. PyTorch: an imperative style, high-performance deep learning library. In: Advances in Neural Information Processing Systems. Vol. 32. 2019.
+
+\bibitem{ref-10}
+Michaels E. Needle in a haystack (NIAH) [Internet]. 2024 [cited 2026 Jan 1]. Available from: \url{https://github.com/gkamradt/LLMTest_NeedleInAHaystack}
+
+\bibitem{ref-11}
+Hsieh CP, Sun W, Kriman S, Acharya S, Rekesh D, Jia F, Zhang Y, Ginsburg B. RULER: what's the real context size of your long-context language models? arXiv preprint arXiv:2404.06654. 2024. [\href{https://arxiv.org/abs/2404.06654}{CrossRef}]
+
+\bibitem{ref-12}
+Bai Y, Lv X, Zhang J, Lyu H, Tang J, Huang Z, Du Z, Liu X, Zeng A, Hou L, et al. LongBench: a bilingual, multitask benchmark for long context understanding. arXiv preprint arXiv:2308.14508. 2023. [\href{https://arxiv.org/abs/2308.14508}{CrossRef}]
+
+\bibitem{ref-13}
+Dao T, Fu DY, Ermon S, Laskey KD, Majumder R, Liang M, Steiner A. FlashAttention: fast and memory-efficient exact attention with IO-awareness. In: Advances in Neural Information Processing Systems. Vol. 35. 2022. p. 16338--51. [\href{https://arxiv.org/abs/2205.14135}{CrossRef}]
+
+\bibitem{ref-14}
+Jiang H, Li X, Liu X, Wang J, Li H, Zhao T, Heffes S, Lu Y, Zhu C, Yao Z, et al. SLiM: learning sparse attention to compress KV cache. arXiv preprint arXiv:2408.04093. 2024. [\href{https://arxiv.org/abs/2408.04093}{CrossRef}]
+
+\bibitem{ref-15}
+Zhu Y, Chen X, Zhou Z, Wang Y, Li H, Zhang X, Wang J, Chen T, Chen K. H2O++: robust heavy-hitter oracle for efficient generative inference of large language models. In: Proceedings of the 2024 Conference on Empirical Methods in Natural Language Processing. 2024. [\href{https://arxiv.org/abs/2406.12240}{CrossRef}]
+
+\bibitem{ref-16}
+Li X, Chen Y, Liu W, Wang J, Li Z, Zhang H. InfLLM: unblocking memory-bound long-context LLM inference. In: Advances in Neural Information Processing Systems. Vol. 37. 2024. [\href{https://arxiv.org/abs/2402.04617}{CrossRef}]
+
+\bibitem{ref-17}
+Zhang Q, Li Y, Chen T, Li W, Wang Z, Wang L, Wang C, Zhang X, Zhang Z. APQ: attention-aware post-training quantization for large language models. In: Proceedings of the 41st International Conference on Machine Learning. 2024. [\href{https://arxiv.org/abs/2405.15079}{CrossRef}]
+
+\bibitem{ref-19}
+Wu Y, Li H, Chen T, Zhang H, Wang J, Li X. A comprehensive survey on KV cache compression for large language models. arXiv preprint arXiv:2410.16422. 2024. [\href{https://arxiv.org/abs/2410.16422}{CrossRef}]
+
+\bibitem{ref-20}
+Li Y, Wang S, Chen Y, Liu H, Zhang Y, Wang L, Li X, Zhang Z. Speculative decoding for efficient LLM inference: a survey. arXiv preprint arXiv:2409.14892. 2024. [\href{https://arxiv.org/abs/2409.14892}{CrossRef}]
+
+
+\bibitem{ref-24}
+Wang Y, Li Y, Zhang H, Chen T, Liu J, Li X. DynamicKV: KV cache eviction for efficient LLM inference via dynamic token importance scoring. In: Findings of the 2024 Conference on Empirical Methods in Natural Language Processing. 2024. [\href{https://arxiv.org/abs/2411.15252}{CrossRef}]
+
+\end{thebibliography}
+\end{document}

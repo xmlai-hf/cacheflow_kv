@@ -1,0 +1,105 @@
+# CacheFlow-KV Evaluation Configuration
+#
+# Usage: python cacheflow_kv/evaluate.py --config cacheflow_kv/config.yaml
+
+# =============================================================================
+# Inference Engines
+# =============================================================================
+engines:
+  # vLLM server with PagedAttention
+  - name: vllm
+    base_url: "http://127.0.0.1:8000/v1"
+    model: "meta-llama/Llama-3.1-8B-Instruct"
+    api_key_env: "VLLM_API_KEY"
+    wire_api: "chat_completions"
+
+  # SGLang server with RadixAttention
+  - name: sglang
+    base_url: "http://127.0.0.1:30000/v1"
+    model: "meta-llama/Llama-3.1-8B-Instruct"
+    api_key_env: "SGLANG_API_KEY"
+    wire_api: "chat_completions"
+
+# =============================================================================
+# Experimental Arms (A/B testing)
+# =============================================================================
+arms:
+  # Baseline: Full KV cache (no compression)
+  - name: full_kv_baseline
+    compression:
+      enabled: false
+    request_overrides: {}
+
+  # CacheFlow-KV: Two-stage with runtime awareness
+  - name: cacheflow_kv_full
+    compression:
+      enabled: true
+      # Stage-A: Token eviction
+      eviction_threshold: 0.15
+      retention_top_k: 2048
+      runtime_aware: true
+      # Stage-B: Approximation
+      method: "int8"
+      compression_ratio: 0.5
+    request_overrides:
+      # vLLM/SGLang specific knobs can go here
+      guided_decoding: null
+
+  # CacheFlow-KV: Aggressive compression (higher ratio)
+  - name: cacheflow_kv_aggressive
+    compression:
+      enabled: true
+      eviction_threshold: 0.25
+      retention_top_k: 1024
+      runtime_aware: true
+      method: "int4"
+      compression_ratio: 0.25
+    request_overrides: {}
+
+  # RocketKV-style: Two-stage without runtime awareness
+  - name: rocketkv_style
+    compression:
+      enabled: true
+      eviction_threshold: 0.15
+      retention_top_k: 2048
+      runtime_aware: false  # Key difference from CacheFlow-KV
+      method: "int8"
+      compression_ratio: 0.5
+    request_overrides: {}
+
+# =============================================================================
+# Run Configuration
+# =============================================================================
+run:
+  # Output directory for results
+  output_dir: "artifacts/cacheflow-kv-eval"
+
+  # Number of trials per task (for statistical significance)
+  trials: 5
+
+  # Timeout per inference request
+  timeout_sec: 300
+
+  # Decoding parameters
+  temperature: 0.7
+  max_tokens: 512
+  seed: 42
+
+  # Context length sweep
+  context_lengths: [4096, 16384, 65536, 131072]
+
+  # Benchmark suites to run
+  benchmarks:
+    - niah       # Needle-in-a-haystack retrieval
+    - ruler      # Synthetic long-context tasks
+    - longbench  # Real-world long-context benchmarks
+
+  # LongBench-specific options
+  longbench_subset: false
+  longbench_tasks:
+    - qasper     # QA on academic papers
+    - qmsum      # QA on meeting transcripts
+    - hotpotqa   # Multi-hop QA
+
+  # Optional: Custom task file (if provided, overrides generated tasks)
+  # custom_tasks_file: "cacheflow_kv/custom_tasks.yaml"
